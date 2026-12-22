@@ -1,0 +1,260 @@
+import socket
+import json
+import threading
+import numpy as np
+import cv2
+import time
+from collections import deque
+
+# --- CONFIGURATION ---
+UDP_IP = "0.0.0.0"
+UDP_PORT = 8080
+NUM_PARTICLES = 100
+NOISE_STD_DEV = 3.0 # Motion noise
+MAP_WIDTH, MAP_HEIGHT = 840, 480 # cm
+#STEP_THRESHOLD = 1.5
+
+# iBeacon known locations (x, y) in cm
+BEACONS = {
+    "beacon_1": np.array([0, 60]),
+    "beacon_2": np.array([420, 60]),
+    #"beacon_3": np.array([50, 200]),
+    #"beacon_4": np.array([350, 200])
+}
+
+# --- BLE CALIBRATION & BUFFERS ---
+TX_POWER = -59.0  # Replace with your measured RSSI at exactly 100cm (1m)
+PATH_LOSS_N = 2.5 # Indoor hallway decay factor (2.0 to 3.0)
+
+rssi_buffers = {
+    "beacon_1": deque(maxlen=10),
+    "beacon_2": deque(maxlen=10)
+}
+
+def rssi_to_cm(rssi):
+    """Convert raw BLE RSSI (dBm) to distance in centimeters."""
+    dist_meters = 10.0 ** ((TX_POWER - rssi) / (10.0 * PATH_LOSS_N))
+    return dist_meters * 100.0
+
+class ParticleFilter:
+    def __init__(self, n_particles):
+        self.n_particles = n_particles
+        self.particles = np.empty((n_particles, 3))
+        
+        # Spawn exactly at B1 (0, 60) with a tight 5cm Gaussian spread
+        self.particles[:, 0] = np.clip(10 + np.random.normal(0, 5, n_particles), 0, 420)
+        self.particles[:, 1] = np.clip(60 + np.random.normal(0, 5, n_particles), 0, 120)
+        
+        # Lock initial heading to 0.0 (Facing East towards B2)
+        self.particles[:, 2] = 0.0 + np.random.normal(0, 0.05, n_particles)
+        
+        self.weights = np.ones(n_particles) / n_particles
+
+    def predict_pdr(self, step_length, yaw):
+        """Move particles based on Weinberg step length and inject Gaussian noise."""
+        # Add noise to movement and heading
+        noisy_step = step_length + np.random.normal(0, NOISE_STD_DEV, self.n_particles)
+        noisy_yaw = yaw + np.random.normal(0, 0.1, self.n_particles)
+
+        # Vectorized kinematic update
+        self.particles[:, 0] += noisy_step * np.cos(noisy_yaw)
+        self.particles[:, 1] += noisy_step * np.sin(noisy_yaw)
+        self.particles[:, 2] = noisy_yaw
+
+    def apply_map_constraints(self):
+        """
+        Temporary Strict Bounding Box for Initial Test: [0, 420] x [0, 120]
+        """
+        x = self.particles[:, 0]
+        y = self.particles[:, 1]
+        
+        # Only the left horizontal corridor is valid
+        valid = (x >= 0) & (x <= 420) & (y >= 0) & (y <= 120)
+        self.weights[~valid] = 0.0 
+        
+        weight_sum = np.sum(self.weights)
+        
+        if weight_sum == 0.0:
+            print("SWARM ANNIHILATION: Drift pushed you into the walls. Respawning at B1...")
+
+            self.particles[:, 0] = np.clip(10 + np.random.normal(0, 5, self.n_particles), 0, 420)
+            self.particles[:, 1] = np.clip(60 + np.random.normal(0, 5, self.n_particles), 0, 120)
+            self.particles[:, 2] = 0.0 + np.random.normal(0, 0.05, self.n_particles)
+            self.weights.fill(1.0 / self.n_particles)
+        else:
+            self.weights /= weight_sum
+
+    def update_weights_ble(self, beacon_id, measured_dist, rssi_variance):
+        """Bayesian Fusion with Dynamic Variance Shield."""
+        if beacon_id not in BEACONS: return
+        
+        beacon_loc = BEACONS[beacon_id]
+        
+        # Vectorized Euclidean distance from all particles to the beacon
+        particle_dists = np.linalg.norm(self.particles[:, :2] - beacon_loc, axis=1)
+        
+        # Dynamic Variance: Higher RSSI variance = wider Gaussian (less trust in this reading)
+        # Prevent division by zero with a minimum floor variance
+        # Minimum 40cm uncertainty floor; scales up to ~150cm+ when RSSI is noisy
+        dynamic_sigma = max(40.0, np.sqrt(rssi_variance) * 25.0) 
+               
+        # Gaussian PDF for weight update
+        likelihood = (1.0 / (np.sqrt(2.0 * np.pi) * dynamic_sigma)) * \
+                     np.exp(-((particle_dists - measured_dist)**2) / (2 * dynamic_sigma**2))
+                     
+        self.weights *= likelihood
+        self.weights += 1.e-300 # Avoid absolute zero div error
+        self.weights /= np.sum(self.weights) # Normalize
+
+    def systematic_resample(self):
+        """Strict C-level Systematic Resampling. O(N) complexity."""
+        # Calculate Effective Sample Size (N_eff)
+        n_eff = 1.0 / np.sum(np.square(self.weights))
+        if n_eff >= self.n_particles / 2.0:
+            return # Don't resample if swarm is healthy
+
+        # Vectorized Systematic Resampling
+        positions = (np.random.random() + np.arange(self.n_particles)) / self.n_particles
+        cumulative_sum = np.cumsum(self.weights)
+        cumulative_sum[-1] = 1.0  # Prevent float precision IndexError
+        indices = np.searchsorted(cumulative_sum, positions)
+        
+        # Reassign particles and reset weights
+        self.particles = self.particles[indices]
+        self.weights.fill(1.0 / self.n_particles)
+
+    def get_centroid(self):
+        return np.average(self.particles[:, :2], weights=self.weights, axis=0)
+
+
+# Shared buffers for async thread communication
+# Shared buffers for async thread communication
+sensor_data = {"accel": deque(maxlen=50), "yaw": 0.0, "ble": []}
+data_lock = threading.Lock()
+
+def udp_listener():
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.bind((UDP_IP, UDP_PORT))
+    print(f"Listening on UDP {UDP_IP}:{UDP_PORT}...")
+    
+    last_gyro_ts = None
+    current_yaw = 0.0 # We must manually integrate heading now
+    
+    while True:
+        data, _ = sock.recvfrom(2048)
+        try:
+            payload = json.loads(data.decode('utf-8'))
+            msg_type = payload.get("type")
+            
+            with data_lock:
+                if msg_type == "android.sensor.accelerometer":
+                    x, y, z = payload["values"]
+                    # Calculate magnitude and strip gravity (9.81)
+                    accel_m = (x**2 + y**2 + z**2)**0.5 - 9.81
+                    sensor_data["accel"].append(accel_m)
+                    
+                elif msg_type == "android.sensor.gyroscope":
+                    ts = payload["timestamp"]
+                    if last_gyro_ts is not None:
+                        # Convert nanoseconds to seconds for dt
+                        dt = (ts - last_gyro_ts) / 1e9 
+                        
+                        # Z-axis (Index 2) rotation is Yaw on Android
+                        z_rad_sec = payload["values"][2] 
+                        
+                        # Numerical Integration: Heading = Heading + (Velocity * Time)
+                        current_yaw += z_rad_sec * dt 
+                        sensor_data["yaw"] = current_yaw
+                        
+                    last_gyro_ts = ts
+                    
+                # We need to catch the BLE data when your teammate turns it on
+                elif msg_type == "ble":
+                    beacon_id = f"beacon_{payload['minor']}"
+                    if beacon_id in BEACONS:
+                        rssi = float(payload["rssi"])
+                        rssi_buffers[beacon_id].append(rssi)
+                        rssi_var = float(np.var(rssi_buffers[beacon_id])) if len(rssi_buffers[beacon_id]) >= 2 else 4.0
+                        smooth_rssi = float(np.median(rssi_buffers[beacon_id]))
+                        dist_cm = rssi_to_cm(smooth_rssi)
+                        print(f"BLE [{beacon_id}] RSSI: {rssi} dBm -> {dist_cm:.1f} cm (var: {rssi_var:.1f})")
+                        sensor_data["ble"].append({
+                            "id": beacon_id,
+                            "dist": dist_cm,
+                            "rssi_var": rssi_var
+                        })
+                    
+        except Exception:
+            pass # Silently drop malformed network noise
+
+# Start background listener
+threading.Thread(target=udp_listener, daemon=True).start()
+
+
+def main():
+    pf = ParticleFilter(NUM_PARTICLES)
+    canvas = np.zeros((MAP_HEIGHT, MAP_WIDTH, 3), dtype=np.uint8)
+    
+    # --- NEW: Step Cooldown State ---
+    last_step_time = time.time()
+    STEP_COOLDOWN = 0.4 # Force 400ms wait between steps
+    WEINBERG_K_CALIBRATED = 20.0 # Dropped from 55.0 to stop the massive jumps
+    STEP_THRESHOLD = 2.0 # Increased to ignore hand jitter
+    
+    while True:
+        with data_lock:
+            # 1. Step Detection with Cooldown
+            if len(sensor_data["accel"]) >= 25: 
+                accel_window = np.array(sensor_data["accel"])
+                a_max, a_min = np.max(accel_window), np.min(accel_window)
+                
+                current_time = time.time()
+                
+                # Check threshold AND ensure 400ms has passed since the last step
+                if (a_max - a_min > STEP_THRESHOLD) and (current_time - last_step_time > STEP_COOLDOWN): 
+                    # Calculate distance
+                    step_len = WEINBERG_K_CALIBRATED * np.power(a_max - a_min, 0.25)
+                    yaw = sensor_data["yaw"]
+                    
+                    # Move Swarm
+                    pf.predict_pdr(step_len, yaw)
+                    
+                    # Reset triggers
+                    last_step_time = current_time
+                    sensor_data["accel"].clear() 
+
+            # 2. BLE Update (Ready for when you turn it on)
+            while sensor_data["ble"]:
+                b_data = sensor_data["ble"].pop(0)
+                pf.update_weights_ble(b_data["id"], b_data["dist"], b_data["rssi_var"])
+                
+        # 3. Constrain & Resample
+        pf.apply_map_constraints()
+        pf.systematic_resample()
+        
+        # 4. UI Rendering (OpenCV)
+        canvas.fill(0)
+        
+        # Draw Test Corridor (Gray)
+        cv2.rectangle(canvas, (0, MAP_HEIGHT - 120), (420, MAP_HEIGHT - 0), (50, 50, 50), -1)
+        
+        # Draw Beacons (Blue)
+        cv2.circle(canvas, (0, MAP_HEIGHT - 60), 6, (255, 0, 0), -1)   # B1
+        cv2.circle(canvas, (420, MAP_HEIGHT - 60), 6, (255, 0, 0), -1) # B2
+        
+        # Draw Particles (Red)
+        for p in pf.particles:
+            cv2.circle(canvas, (int(p[0]), MAP_HEIGHT - int(p[1])), 2, (0, 0, 255), -1)
+            
+        # Draw Centroid (Green)
+        centroid = pf.get_centroid()
+        cv2.circle(canvas, (int(centroid[0]), MAP_HEIGHT - int(centroid[1])), 5, (0, 255, 0), -1)
+        
+        cv2.imshow("T-Junction Navigation POC", canvas)
+        if cv2.waitKey(20) & 0xFF == 27: # ESC to quit
+            break
+
+    cv2.destroyAllWindows()
+
+if __name__ == "__main__":
+    main()
