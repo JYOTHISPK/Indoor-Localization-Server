@@ -6,6 +6,7 @@ import cv2
 import time
 import os
 from collections import deque
+from map_nav import OCCUPANCY_GRID, CELL_SIZE_CM, is_walkable, get_path
 
 # --- CONFIGURATION ---
 UDP_IP = "0.0.0.0"
@@ -67,21 +68,13 @@ class ParticleFilter:
         self.particles[:, 2] = noisy_yaw
 
     def apply_map_constraints(self):
-        """
-        Temporary Strict Bounding Box for Initial Test: [0, 420] x [0, 120]
-        """
-        x = self.particles[:, 0]
-        y = self.particles[:, 1]
-        
-        # Only the left horizontal corridor is valid
-        valid = (x >= 0) & (x <= 420) & (y >= 0) & (y <= 120)
-        self.weights[~valid] = 0.0 
-        
+        """Enforce T-junction walls using the O(1) occupancy grid."""
+        valid = is_walkable(self.particles[:, 0], self.particles[:, 1])
+        self.weights[~valid] = 0.0
+
         weight_sum = np.sum(self.weights)
-        
         if weight_sum == 0.0:
             print("SWARM ANNIHILATION: Drift pushed you into the walls. Respawning at B1...")
-
             self.particles[:, 0] = np.clip(10 + np.random.normal(0, 5, self.n_particles), 0, 420)
             self.particles[:, 1] = np.clip(60 + np.random.normal(0, 5, self.n_particles), 0, 120)
             self.particles[:, 2] = 0.0 + np.random.normal(0, 0.05, self.n_particles)
@@ -146,7 +139,7 @@ def udp_listener():
     current_yaw = 0.0 # We must manually integrate heading now
 
     os.makedirs("logs", exist_ok=True)
-    log_file = open(f"logs/walk_{int(time.time())}.jsonl", "a")
+    log_file = open(f"logs/walk_{int(time.time())}.jsonl", "a", buffering=1)
     
     while True:
         data, _ = sock.recvfrom(2048)
@@ -203,6 +196,8 @@ threading.Thread(target=udp_listener, daemon=True).start()
 
 def main():
     pf = ParticleFilter(NUM_PARTICLES)
+    GOAL_XY = (420, 420)
+    active_path = get_path(pf.get_centroid(), GOAL_XY)
     canvas = np.zeros((MAP_HEIGHT, MAP_WIDTH, 3), dtype=np.uint8)
     
     # --- NEW: Step Cooldown State ---
@@ -228,6 +223,8 @@ def main():
                     
                     # Move Swarm
                     pf.predict_pdr(step_len, yaw)
+                    c = pf.get_centroid()
+                    print(f"STEP: {step_len:.1f} cm | Yaw: {np.degrees(yaw):.1f}° | FUSED: ({c[0]:.1f}, {c[1]:.1f})")
                     
                     # Reset triggers
                     last_step_time = current_time
@@ -243,10 +240,18 @@ def main():
         pf.systematic_resample()
         
         # 4. UI Rendering (OpenCV)
-        canvas.fill(0)
         
         # Draw Test Corridor (Gray)
-        cv2.rectangle(canvas, (0, MAP_HEIGHT - 120), (420, MAP_HEIGHT - 0), (50, 50, 50), -1)
+        # Draw T-junction walkable corridors from OCCUPANCY_GRID (Gray)
+        grid_img = np.flipud(OCCUPANCY_GRID * 50)
+        grid_bgr = cv2.cvtColor(grid_img, cv2.COLOR_GRAY2BGR)
+        canvas = cv2.resize(grid_bgr, (MAP_WIDTH, MAP_HEIGHT), interpolation=cv2.INTER_NEAREST)
+
+        # Draw A* Path (Yellow) & Goal (Magenta)
+        if active_path:
+            pts = np.array([[int(x), MAP_HEIGHT - int(y)] for x, y in active_path], dtype=np.int32)
+            cv2.polylines(canvas, [pts], False, (0, 255, 255), 2)
+        cv2.circle(canvas, (int(GOAL_XY[0]), MAP_HEIGHT - int(GOAL_XY[1])), 7, (255, 0, 255), -1)
         
         # Draw Beacons (Blue)
         cv2.circle(canvas, (0, MAP_HEIGHT - 60), 6, (255, 0, 0), -1)   # B1
