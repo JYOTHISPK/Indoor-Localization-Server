@@ -4,6 +4,7 @@ import threading
 import numpy as np
 import cv2
 import time
+import os
 from collections import deque
 
 # --- CONFIGURATION ---
@@ -23,7 +24,7 @@ BEACONS = {
 }
 
 # --- BLE CALIBRATION & BUFFERS ---
-TX_POWER = -59.0  # Replace with your measured RSSI at exactly 100cm (1m)
+TX_POWER = -58.0  # Replace with your measured RSSI at exactly 100cm (1m)
 PATH_LOSS_N = 2.5 # Indoor hallway decay factor (2.0 to 3.0)
 
 rssi_buffers = {
@@ -31,10 +32,14 @@ rssi_buffers = {
     "beacon_2": deque(maxlen=10)
 }
 
+HAND_HEIGHT_CM = 105.0  # Your walking hand height off the floor
+
 def rssi_to_cm(rssi):
-    """Convert raw BLE RSSI (dBm) to distance in centimeters."""
-    dist_meters = 10.0 ** ((TX_POWER - rssi) / (10.0 * PATH_LOSS_N))
-    return dist_meters * 100.0
+    """Convert raw BLE RSSI (dBm) to 2D horizontal distance in cm."""
+    dist_3d_cm = (10.0 ** ((TX_POWER - rssi) / (10.0 * PATH_LOSS_N))) * 100.0
+    if dist_3d_cm <= HAND_HEIGHT_CM:
+        return 0.0
+    return float(np.sqrt(dist_3d_cm**2 - HAND_HEIGHT_CM**2))
 
 class ParticleFilter:
     def __init__(self, n_particles):
@@ -139,9 +144,14 @@ def udp_listener():
     
     last_gyro_ts = None
     current_yaw = 0.0 # We must manually integrate heading now
+
+    os.makedirs("logs", exist_ok=True)
+    log_file = open(f"logs/walk_{int(time.time())}.jsonl", "a")
     
     while True:
         data, _ = sock.recvfrom(2048)
+        raw_str = data.decode('utf-8', errors='ignore')
+        log_file.write(json.dumps({"t": time.time(), "raw": raw_str}) + "\n")
         try:
             payload = json.loads(data.decode('utf-8'))
             msg_type = payload.get("type")
