@@ -47,40 +47,91 @@ class ParticleFilter:
         self.n_particles = n_particles
         self.particles = np.empty((n_particles, 3))
         
-        # Spawn exactly at B1 (0, 60) with a tight 5cm Gaussian spread
         self.particles[:, 0] = np.clip(10 + np.random.normal(0, 5, n_particles), 0, 420)
         self.particles[:, 1] = np.clip(60 + np.random.normal(0, 5, n_particles), 0, 120)
-        
-        # Lock initial heading to 0.0 (Facing East towards B2)
         self.particles[:, 2] = 0.0 + np.random.normal(0, 0.05, n_particles)
         
         self.weights = np.ones(n_particles) / n_particles
+        self.last_valid_centroid = np.array([10.0, 60.0])
+        self.last_yaw = 0.0
 
     def predict_pdr(self, step_length, yaw):
-        """Move particles based on Weinberg step length and inject Gaussian noise."""
-        # Add noise to movement and heading
+        """Move particles with Weinberg PDR + wall sliding + T-junction snapping."""
+        old_x = self.particles[:, 0].copy()
+        old_y = self.particles[:, 1].copy()
+
         noisy_step = step_length + np.random.normal(0, NOISE_STD_DEV, self.n_particles)
         noisy_yaw = yaw + np.random.normal(0, 0.1, self.n_particles)
 
-        # Vectorized kinematic update
-        self.particles[:, 0] += noisy_step * np.cos(noisy_yaw)
-        self.particles[:, 1] += noisy_step * np.sin(noisy_yaw)
+        dx = noisy_step * np.cos(noisy_yaw)
+        dy = noisy_step * np.sin(noisy_yaw)
+
+        new_x = old_x + dx
+        new_y = old_y + dy
+
+        valid = is_walkable(new_x, new_y)
+        hit = ~valid
+
+        if np.any(hit):
+            # 1. T-Junction Snap: near junction, pushing North into the horizontal wall
+            near_junc = hit & (old_x >= 260) & (old_x <= 540) & (old_y <= 125) & (dy > 0)
+            if np.any(near_junc):
+                snapped_x = np.clip(420.0 + np.random.normal(0, 15, np.sum(near_junc)), 370, 470)
+                snapped_y = np.clip(new_y[near_junc], 125, 475)
+                new_x[near_junc] = snapped_x
+                new_y[near_junc] = snapped_y
+                hit = ~is_walkable(new_x, new_y)
+
+            # 2. Wall Sliding: try moving along X only, then Y only, else stay at wall
+            if np.any(hit):
+                slide_x = hit & is_walkable(new_x, old_y)
+                new_y[slide_x] = old_y[slide_x]
+
+                still_hit = hit & ~slide_x
+                slide_y = still_hit & is_walkable(old_x, new_y)
+                new_x[slide_y] = old_x[slide_y]
+
+                stuck = still_hit & ~slide_y
+                new_x[stuck] = old_x[stuck]
+                new_y[stuck] = old_y[stuck]
+
+        self.particles[:, 0] = new_x
+        self.particles[:, 1] = new_y
         self.particles[:, 2] = noisy_yaw
+        self.last_yaw = yaw
 
     def apply_map_constraints(self):
-        """Enforce T-junction walls using the O(1) occupancy grid."""
+        """Enforce T-junction walls with local respawn + junction corner-snapping."""
         valid = is_walkable(self.particles[:, 0], self.particles[:, 1])
         self.weights[~valid] = 0.0
 
         weight_sum = np.sum(self.weights)
         if weight_sum == 0.0:
-            print("SWARM ANNIHILATION: Drift pushed you into the walls. Respawning at B1...")
-            self.particles[:, 0] = np.clip(10 + np.random.normal(0, 5, self.n_particles), 0, 420)
-            self.particles[:, 1] = np.clip(60 + np.random.normal(0, 5, self.n_particles), 0, 120)
-            self.particles[:, 2] = 0.0 + np.random.normal(0, 0.05, self.n_particles)
+            lx, ly = self.last_valid_centroid
+            yaw_deg = np.degrees(self.last_yaw) % 360
+
+            if (260 <= lx <= 540) and (ly <= 125) and (45 <= yaw_deg <= 135):
+                print(f"JUNCTION SNAP from ({lx:.1f}, {ly:.1f}) -> (420, 140)")
+                rx, ry = 420.0, 140.0
+            else:
+                print(f"WALL HIT: Respawning locally near ({lx:.1f}, {ly:.1f}) | Yaw: {yaw_deg:.1f}°")
+                rx, ry = lx, ly
+
+            self.particles[:, 0] = rx + np.random.normal(0, 15, self.n_particles)
+            self.particles[:, 1] = ry + np.random.normal(0, 15, self.n_particles)
+            self.particles[:, 2] = self.last_yaw + np.random.normal(0, 0.1, self.n_particles)
+
+            valid_respawn = is_walkable(self.particles[:, 0], self.particles[:, 1])
+            if not np.any(valid_respawn):
+                self.particles[:, 0] = rx
+                self.particles[:, 1] = ry
+            else:
+                self.particles[~valid_respawn] = self.particles[valid_respawn][0]
+
             self.weights.fill(1.0 / self.n_particles)
         else:
             self.weights /= weight_sum
+            self.last_valid_centroid = self.get_centroid()  # <-- Without this, it always respawns at (10, 60)
 
     def update_weights_ble(self, beacon_id, measured_dist, rssi_variance):
         """Bayesian Fusion with Dynamic Variance Shield."""
@@ -203,8 +254,8 @@ def main():
     # --- NEW: Step Cooldown State ---
     last_step_time = time.time()
     STEP_COOLDOWN = 0.4 # Force 400ms wait between steps
-    WEINBERG_K_CALIBRATED = 20.0 # Dropped from 55.0 to stop the massive jumps
-    STEP_THRESHOLD = 2.0 # Increased to ignore hand jitter
+    WEINBERG_K_CALIBRATED = 25.0 # Dropped from 55.0 to stop the massive jumps
+    STEP_THRESHOLD = 2.2 # Increased to ignore hand jitter
     
     while True:
         with data_lock:
@@ -216,7 +267,7 @@ def main():
                 current_time = time.time()
                 
                 # Check threshold AND ensure 400ms has passed since the last step
-                if (a_max - a_min > STEP_THRESHOLD) and (current_time - last_step_time > STEP_COOLDOWN): 
+                if (a_max - a_min > STEP_THRESHOLD) and (np.std(accel_window) > 0.4) and (current_time - last_step_time > STEP_COOLDOWN): 
                     # Calculate distance
                     step_len = WEINBERG_K_CALIBRATED * np.power(a_max - a_min, 0.25)
                     yaw = sensor_data["yaw"]
