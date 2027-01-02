@@ -7,6 +7,7 @@ import time
 import os
 from collections import deque
 from map_nav import OCCUPANCY_GRID, CELL_SIZE_CM, is_walkable, get_path
+from metrics import MetricsLogger
 
 # --- CONFIGURATION ---
 UDP_IP = "0.0.0.0"
@@ -29,8 +30,8 @@ TX_POWER = -58.0  # Replace with your measured RSSI at exactly 100cm (1m)
 PATH_LOSS_N = 2.5 # Indoor hallway decay factor (2.0 to 3.0)
 
 rssi_buffers = {
-    "beacon_1": deque(maxlen=10),
-    "beacon_2": deque(maxlen=10)
+    "beacon_1": deque(maxlen=4),
+    "beacon_2": deque(maxlen=4)
 }
 
 HAND_HEIGHT_CM = 105.0  # Your walking hand height off the floor
@@ -146,7 +147,14 @@ class ParticleFilter:
         # Prevent division by zero with a minimum floor variance
         # Minimum 40cm uncertainty floor; scales up to ~150cm+ when RSSI is noisy
         dynamic_sigma = max(40.0, np.sqrt(rssi_variance) * 25.0) 
-               
+
+        # Proximity Checkpoint: strong close-range signal snaps lagging/overshooting swarm
+        if measured_dist < 80.0:
+            print(f">>> BLE CHECKPOINT [{beacon_id}] ({measured_dist:.1f} cm)")
+            dynamic_sigma = 25.0
+            # Gently pull 20% of the distance toward the checkpoint beacon
+            self.particles[:, :2] += 0.2 * (beacon_loc - self.particles[:, :2])
+        
         # Gaussian PDF for weight update
         likelihood = (1.0 / (np.sqrt(2.0 * np.pi) * dynamic_sigma)) * \
                      np.exp(-((particle_dists - measured_dist)**2) / (2 * dynamic_sigma**2))
@@ -182,6 +190,7 @@ sensor_data = {"accel": deque(maxlen=50), "yaw": 0.0, "ble": []}
 data_lock = threading.Lock()
 
 def udp_listener():
+
     sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     sock.bind((UDP_IP, UDP_PORT))
     print(f"Listening on UDP {UDP_IP}:{UDP_PORT}...")
@@ -210,16 +219,12 @@ def udp_listener():
                 elif msg_type == "android.sensor.gyroscope":
                     ts = payload["timestamp"]
                     if last_gyro_ts is not None:
-                        # Convert nanoseconds to seconds for dt
-                        dt = (ts - last_gyro_ts) / 1e9 
-                        
-                        # Z-axis (Index 2) rotation is Yaw on Android
-                        z_rad_sec = payload["values"][2] 
-                        
-                        # Numerical Integration: Heading = Heading + (Velocity * Time)
-                        current_yaw += z_rad_sec * dt 
-                        sensor_data["yaw"] = current_yaw
-                        
+                        dt = (ts - last_gyro_ts) / 1e9
+                        z_rad_sec = payload["values"][2]
+                        # Guard against UDP lag spikes + tiny noise floor only
+                        if 0 < dt < 0.1 and abs(z_rad_sec) > 0.015:
+                            current_yaw += z_rad_sec * dt
+                            sensor_data["yaw"] = current_yaw
                     last_gyro_ts = ts
                     
                 # We need to catch the BLE data when your teammate turns it on
@@ -256,69 +261,72 @@ def main():
     STEP_COOLDOWN = 0.4 # Force 400ms wait between steps
     WEINBERG_K_CALIBRATED = 25.0 # Dropped from 55.0 to stop the massive jumps
     STEP_THRESHOLD = 2.2 # Increased to ignore hand jitter
-    
-    while True:
-        with data_lock:
-            # 1. Step Detection with Cooldown
-            if len(sensor_data["accel"]) >= 25: 
-                accel_window = np.array(sensor_data["accel"])
-                a_max, a_min = np.max(accel_window), np.min(accel_window)
-                
-                current_time = time.time()
-                
-                # Check threshold AND ensure 400ms has passed since the last step
-                if (a_max - a_min > STEP_THRESHOLD) and (np.std(accel_window) > 0.4) and (current_time - last_step_time > STEP_COOLDOWN): 
-                    # Calculate distance
-                    step_len = WEINBERG_K_CALIBRATED * np.power(a_max - a_min, 0.25)
-                    yaw = sensor_data["yaw"]
-                    
-                    # Move Swarm
-                    pf.predict_pdr(step_len, yaw)
-                    c = pf.get_centroid()
-                    print(f"STEP: {step_len:.1f} cm | Yaw: {np.degrees(yaw):.1f}° | FUSED: ({c[0]:.1f}, {c[1]:.1f})")
-                    
-                    # Reset triggers
-                    last_step_time = current_time
-                    sensor_data["accel"].clear() 
 
-            # 2. BLE Update (Ready for when you turn it on)
-            while sensor_data["ble"]:
-                b_data = sensor_data["ble"].pop(0)
-                pf.update_weights_ble(b_data["id"], b_data["dist"], b_data["rssi_var"])
-                
-        # 3. Constrain & Resample
-        pf.apply_map_constraints()
-        pf.systematic_resample()
-        
-        # 4. UI Rendering (OpenCV)
-        
-        # Draw Test Corridor (Gray)
-        # Draw T-junction walkable corridors from OCCUPANCY_GRID (Gray)
-        grid_img = np.flipud(OCCUPANCY_GRID * 50)
-        grid_bgr = cv2.cvtColor(grid_img, cv2.COLOR_GRAY2BGR)
-        canvas = cv2.resize(grid_bgr, (MAP_WIDTH, MAP_HEIGHT), interpolation=cv2.INTER_NEAREST)
+    with MetricsLogger() as logger:
+        while True:
+            with data_lock:
+                # 1. Step Detection with Cooldown
+                if len(sensor_data["accel"]) >= 25: 
+                    accel_window = np.array(sensor_data["accel"])
+                    a_max, a_min = np.max(accel_window), np.min(accel_window)
+                    
+                    current_time = time.time()
+                    
+                    # Check threshold AND ensure 400ms has passed since the last step
+                    if (a_max - a_min > STEP_THRESHOLD) and (np.std(accel_window) > 0.4) and (current_time - last_step_time > STEP_COOLDOWN): 
+                        # Calculate distance
+                        step_len = WEINBERG_K_CALIBRATED * np.power(a_max - a_min, 0.25)
+                        step_len = float(np.clip(step_len, 28.0, 65.0))
+                        yaw = sensor_data["yaw"]
+                        
+                        # Move Swarm
+                        pf.predict_pdr(step_len, yaw)
+                        c = pf.get_centroid()
+                        logger.log(c[0], c[1])
+                        print(f"STEP: {step_len:.1f} cm | Yaw: {np.degrees(yaw):.1f}° | FUSED: ({c[0]:.1f}, {c[1]:.1f})")
+                        
+                        # Reset triggers
+                        last_step_time = current_time
+                        sensor_data["accel"].clear() 
 
-        # Draw A* Path (Yellow) & Goal (Magenta)
-        if active_path:
-            pts = np.array([[int(x), MAP_HEIGHT - int(y)] for x, y in active_path], dtype=np.int32)
-            cv2.polylines(canvas, [pts], False, (0, 255, 255), 2)
-        cv2.circle(canvas, (int(GOAL_XY[0]), MAP_HEIGHT - int(GOAL_XY[1])), 7, (255, 0, 255), -1)
-        
-        # Draw Beacons (Blue)
-        cv2.circle(canvas, (0, MAP_HEIGHT - 60), 6, (255, 0, 0), -1)   # B1
-        cv2.circle(canvas, (420, MAP_HEIGHT - 60), 6, (255, 0, 0), -1) # B2
-        
-        # Draw Particles (Red)
-        for p in pf.particles:
-            cv2.circle(canvas, (int(p[0]), MAP_HEIGHT - int(p[1])), 2, (0, 0, 255), -1)
+                # 2. BLE Update (Ready for when you turn it on)
+                while sensor_data["ble"]:
+                    b_data = sensor_data["ble"].pop(0)
+                    pf.update_weights_ble(b_data["id"], b_data["dist"], b_data["rssi_var"])
+                
+            # 3. Constrain & Resample
+            pf.apply_map_constraints()
+            pf.systematic_resample()
             
-        # Draw Centroid (Green)
-        centroid = pf.get_centroid()
-        cv2.circle(canvas, (int(centroid[0]), MAP_HEIGHT - int(centroid[1])), 5, (0, 255, 0), -1)
-        
-        cv2.imshow("T-Junction Navigation POC", canvas)
-        if cv2.waitKey(20) & 0xFF == 27: # ESC to quit
-            break
+            # 4. UI Rendering (OpenCV)
+            
+            # Draw Test Corridor (Gray)
+            # Draw T-junction walkable corridors from OCCUPANCY_GRID (Gray)
+            grid_img = np.flipud(OCCUPANCY_GRID * 50)
+            grid_bgr = cv2.cvtColor(grid_img, cv2.COLOR_GRAY2BGR)
+            canvas = cv2.resize(grid_bgr, (MAP_WIDTH, MAP_HEIGHT), interpolation=cv2.INTER_NEAREST)
+
+            # Draw A* Path (Yellow) & Goal (Magenta)
+            if active_path:
+                pts = np.array([[int(x), MAP_HEIGHT - int(y)] for x, y in active_path], dtype=np.int32)
+                cv2.polylines(canvas, [pts], False, (0, 255, 255), 2)
+            cv2.circle(canvas, (int(GOAL_XY[0]), MAP_HEIGHT - int(GOAL_XY[1])), 7, (255, 0, 255), -1)
+            
+            # Draw Beacons (Blue)
+            cv2.circle(canvas, (0, MAP_HEIGHT - 60), 6, (255, 0, 0), -1)   # B1
+            cv2.circle(canvas, (420, MAP_HEIGHT - 60), 6, (255, 0, 0), -1) # B2
+            
+            # Draw Particles (Red)
+            for p in pf.particles:
+                cv2.circle(canvas, (int(p[0]), MAP_HEIGHT - int(p[1])), 2, (0, 0, 255), -1)
+                
+            # Draw Centroid (Green)
+            centroid = pf.get_centroid()
+            cv2.circle(canvas, (int(centroid[0]), MAP_HEIGHT - int(centroid[1])), 5, (0, 255, 0), -1)
+            
+            cv2.imshow("T-Junction Navigation POC", canvas)
+            if cv2.waitKey(20) & 0xFF == 27: # ESC to quit
+                break
 
     cv2.destroyAllWindows()
 
